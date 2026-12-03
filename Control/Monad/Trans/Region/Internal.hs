@@ -6,10 +6,7 @@
            , MultiParamTypeClasses      -- For the AncestorRegion class.
            , UndecidableInstances       -- For the AncestorRegion instances.
            , FlexibleInstances          -- ,,          ,,          ,,
-           , OverlappingInstances       -- ,,          ,,          ,,
-           , TypeFamilies               -- For the RegionBaseControl class.
-           , FunctionalDependencies     -- ,,          ,,          ,,
-           , FlexibleContexts           -- For MonadBase.
+           , TypeOperators              -- For the equality constraints.
   #-}
 
 -------------------------------------------------------------------------------
@@ -54,13 +51,6 @@ module Control.Monad.Trans.Region.Internal
       -- ** Local regions
     , LocalRegion, Local, unsafeStripLocal
 
-      -- * RegionBaseControl & MonadBaseControl
-    , RegionBaseControl(..)
-
-    , unsafeControl
-    , unsafeLiftBaseOp
-    , unsafeLiftBaseOp_
-
       -- * Utilities for writing monadic instances
     , liftCallCC
     , mapRegionT
@@ -75,27 +65,26 @@ module Control.Monad.Trans.Region.Internal
 -- from base:
 import Prelude             ( (+), (-) )
 import Control.Applicative ( Applicative, Alternative )
-import Control.Monad       ( Monad, return, when, forM_, liftM, MonadPlus, (>>=) )
+import Control.Monad       ( Monad, return, when, forM_, MonadPlus )
 import Control.Monad.Fix   ( MonadFix )
-import Control.Exception   ( bracket, mask_ )
+import Control.Exception   ( mask_ )
 import System.IO           ( IO )
 import Data.Function       ( ($), (.) )
 import Data.Functor        ( Functor )
 import Data.Eq             ( (==) )
 import Data.Int            ( Int )
+import Data.Kind           ( Type )
+import Data.Type.Equality  ( type (~) )
 import Data.IORef          ( IORef, newIORef
                            , readIORef, modifyIORef, atomicModifyIORef'
                            )
 
--- from monad-control:
-import Control.Monad.Trans.Control (MonadTransControl(..), MonadBaseControl(..))
-
--- from transformers-base:
-import Control.Monad.Base (MonadBase, liftBase, liftBaseDefault)
+-- from exceptions:
+import Control.Monad.Catch ( MonadThrow, MonadCatch, MonadMask, bracket )
 
 -- from transformers:
 import Control.Monad.Trans.Class ( MonadTrans, lift )
-import Control.Monad.IO.Class    ( MonadIO )
+import Control.Monad.IO.Class    ( MonadIO, liftIO )
 
 import qualified Control.Monad.Trans.Reader as R ( liftCallCC, liftCatch )
 import           Control.Monad.Trans.Reader ( ReaderT(ReaderT), runReaderT, mapReaderT )
@@ -119,6 +108,9 @@ newtype RegionT s parent a = RegionT (RegionStT parent a)
              , MonadFix
              , MonadTrans
              , MonadIO
+             , MonadThrow
+             , MonadCatch
+             , MonadMask
              )
 
 -- | The state of a region is a list of resource finalizers which need to be
@@ -156,7 +148,7 @@ using 'dup'.
 Duplicating a finalizer means that instead of it being performed when the
 current region terminates it is performed when the parent region terminates.
 -}
-newtype FinalizerHandle (r :: * -> *) = FinalizerHandle RefCountedFinalizer
+newtype FinalizerHandle (r :: Type -> Type) = FinalizerHandle RefCountedFinalizer
 
 {-| Register the 'Finalizer' in the region. When the region terminates all
 registered finalizers will be perfomed if they're not duplicated to a parent
@@ -184,10 +176,10 @@ finalizer 2
 finalizer 1
 @
 -}
-onExit :: (region ~ RegionT s parent, MonadBase IO parent)
+onExit :: (region ~ RegionT s parent, MonadIO parent)
        => Finalizer
        -> region (FinalizerHandle region)
-onExit finalizer = RegionT $ ReaderT $ \hsIORef -> liftBase $ do
+onExit finalizer = RegionT $ ReaderT $ \hsIORef -> liftIO $ do
                      refCntIORef <- newIORef 1
                      let h = RefCountedFinalizer finalizer refCntIORef
                      modifyIORef hsIORef (h:)
@@ -213,9 +205,9 @@ be returned from this function. (Note the similarity with the @ST@ monad.)
 
 Note that it is possible to run a region inside another region.
 -}
-runRegionT :: (RegionBaseControl IO parent)
+runRegionT :: (MonadMask parent, MonadIO parent)
            => (forall s. RegionT s parent a) -> parent a
-runRegionT r = unsafeLiftBaseOp (bracket before after) thing
+runRegionT r = bracket (liftIO before) (liftIO . after) thing
     where
       before = newIORef []
       thing hsIORef = runReaderT (unRegionT r) hsIORef
@@ -278,7 +270,7 @@ Back in the parent region you can safely operate on @r1hDup@.
 class Dup handle where
     dup :: ( region ~ RegionT cs parent
            , parent ~ RegionT ps grandParent
-           , MonadBase IO grandParent
+           , MonadIO grandParent
            )
         => handle region -- ^
         -> region (handle parent)
@@ -286,11 +278,11 @@ class Dup handle where
 instance Dup FinalizerHandle where
     dup = lift . copy
 
-copy :: (region ~ RegionT s parent, MonadBase IO parent)
+copy :: (region ~ RegionT s parent, MonadIO parent)
      => FinalizerHandle r
      -> region (FinalizerHandle region)
 copy (FinalizerHandle h@(RefCountedFinalizer _ refCntIORef)) =
-  RegionT $ ReaderT $ \hsIORef -> liftBase $ mask_ $ do
+  RegionT $ ReaderT $ \hsIORef -> liftIO $ mask_ $ do
     atomicModifyIORef' refCntIORef $ \refCnt -> (refCnt + 1, ())
     modifyIORef hsIORef (h:)
     return $ FinalizerHandle h
@@ -330,12 +322,12 @@ add new instances of 'AncestorRegion' (as these would have to be made instances 
 class    (InternalAncestorRegion parent region) => AncestorRegion parent region
 instance (InternalAncestorRegion parent region) => AncestorRegion parent region
 
-class InternalAncestorRegion (parent :: * -> *) (region :: * -> *)
+class InternalAncestorRegion (parent :: Type -> Type) (region :: Type -> Type)
 
 instance InternalAncestorRegion (RegionT s m) (RegionT s m)
 
-instance (InternalAncestorRegion parent            region) =>
-          InternalAncestorRegion parent (RegionT s region)
+instance {-# OVERLAPPABLE #-} (InternalAncestorRegion parent            region) =>
+                               InternalAncestorRegion parent (RegionT s region)
 
 
 --------------------------------------------------------------------------------
@@ -366,7 +358,7 @@ An example is the @LocalPtr@ in the @alloca@ function from the
 @regional-pointers@ package:
 
 @
-alloca :: (Storable a, RegionBaseControl IO parent)
+alloca :: (Storable a, MonadMask parent, MonadIO parent)
        => (forall sl. LocalPtr a ('LocalRegion' sl s) -> RegionT ('Local' s) parent b)
        -> RegionT s parent b
 @
@@ -403,103 +395,6 @@ handle outside its 'Local' region.
 unsafeStripLocal :: RegionT (Local s) parent a -> RegionT s parent a
 unsafeStripLocal = RegionT . unRegionT
 
-
---------------------------------------------------------------------------------
--- * MonadTransControl & MonadControlIO
---------------------------------------------------------------------------------
-
---------------------------------------------------------------------------------
--- ** MonadBaseControl type class
---------------------------------------------------------------------------------
-
-{-|
-Regions do not have an instance for 'MonadBaseControl' since that would break the
-safety guarantees. (Think about lifting 'forkIO' into a region!)
-
-However 'runRegionT' and other operations on regions do need the ability to lift
-control operations. This is where the 'RegionBaseControl' class comes in. This
-class is identical to `MonadBaseControl` but its 'unsafeLiftBaseWith' method is
-not exported by this module. So users can't accidentally break the safety.
-
-Note that a 'RegionT' is an instance of this class. For the rest there is a
-catch-all @instance 'MonadBaseControl' m => 'RegionControlControl' m@.
--}
-class MonadBase b m => RegionBaseControl b m | m -> b where
-    -- | Monadic state of @m@.
-    data RegionStM m :: * -> *
-
-    -- | @liftBaseWith@ is similar to 'liftIO' and 'liftBase' in that it
-    -- lifts a base computation to the constructed monad.
-    --
-    -- Instances should satisfy similar laws as the 'MonadIO' and 'MonadBase' laws:
-    --
-    -- @liftBaseWith . const . return = return@
-    --
-    -- @liftBaseWith (const (m >>= f)) = liftBaseWith (const m) >>= liftBaseWith . const . f@
-    --
-    -- The difference with 'liftBase' is that before lifting the base computation
-    -- @liftBaseWith@ captures the state of @m@. It then provides the base
-    -- computation with a 'RunInBase' function that allows running @m@
-    -- computations in the base monad on the captured state.
-    unsafeLiftBaseWith :: (RunRegionInBase m b -> b a) -> m a
-
-    -- | Construct a @m@ computation from the monadic state of @m@ that is
-    -- returned from a 'RunInBase' function.
-    --
-    -- Instances should satisfy:
-    --
-    -- @liftBaseWith (\\runInBase -> runInBase m) >>= restoreM = m@
-    unsafeRestoreM :: RegionStM m a -> m a
-
--- | A function that runs a @m@ computation on the monadic state that was
--- captured by 'liftBaseWith'
---
--- A @RunInBase m@ function yields a computation in the base monad of @m@ that
--- returns the monadic state of @m@. This state can later be used to restore the
--- @m@ computation using 'restoreM'.
-type RunRegionInBase m b = forall a. m a -> b (RegionStM m a)
-
-instance (RegionBaseControl b parent) => RegionBaseControl b (RegionT s parent) where
-    newtype RegionStM (RegionT s parent) a =
-            RegionStR {unRegionStR :: RegionStM parent (StT RegionStT a)}
-
-    unsafeLiftBaseWith f =
-        RegionT $
-          liftWith $ \runRdr ->
-            unsafeLiftBaseWith $ \runInBase ->
-              f $ liftM RegionStR . runInBase . runRdr . unRegionT
-
-    unsafeRestoreM = RegionT . restoreT . unsafeRestoreM . unRegionStR
-
-instance (MonadBaseControl b m) => RegionBaseControl b m where
-    newtype RegionStM m a = RegionStM {unRegionStM :: StM m a}
-
-    unsafeLiftBaseWith f =
-      liftBaseWith $ \runM -> f (liftM RegionStM . runM)
-
-    unsafeRestoreM = restoreM . unRegionStM
-
-instance (MonadBase b parent) => MonadBase b (RegionT s parent) where
-    liftBase = liftBaseDefault
-
--- | An often used composition:
--- @unsafeControl f = 'unsafeLiftBaseWith' f >>= 'unsafeRestoreM'@
-unsafeControl :: (RegionBaseControl b m)
-              => (RunRegionInBase m b -> b (RegionStM m a)) -> m a
-unsafeControl f = unsafeLiftBaseWith f >>= unsafeRestoreM
-{-# INLINE unsafeControl #-}
-
-unsafeLiftBaseOp :: RegionBaseControl b m
-           => ((a -> b (RegionStM m c)) -> b (RegionStM m d))
-           -> ((a ->              m c)  ->              m d)
-unsafeLiftBaseOp f = \g -> unsafeControl $ \runInBase -> f $ runInBase . g
-{-# INLINE unsafeLiftBaseOp #-}
-
-unsafeLiftBaseOp_ :: RegionBaseControl b m
-            => (b (RegionStM m a) -> b (RegionStM m c))
-            -> (             m a  ->              m c)
-unsafeLiftBaseOp_ f = \m -> unsafeControl $ \runInBase -> f $ runInBase m
-{-# INLINE unsafeLiftBaseOp_ #-}
 
 --------------------------------------------------------------------------------
 -- * Utilities for writing monadic instances

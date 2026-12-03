@@ -11,13 +11,6 @@
 module Control.Monad.Trans.Region.Unsafe
     ( -- * Local regions
       unsafeStripLocal
-
-      -- * RegionBaseControl
-    , RegionBaseControl(..)
-
-    , unsafeControl
-    , unsafeLiftBaseOp
-    , unsafeLiftBaseOp_
     ) where
 
 import Control.Monad.Trans.Region.Internal

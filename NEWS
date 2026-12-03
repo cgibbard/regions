@@ -1,3 +1,19 @@
+0.12
+
+* Support GHC-9.14.
+
+* Removed the RegionBaseControl class and the unsafeControl, unsafeLiftBaseOp
+  and unsafeLiftBaseOp_ functions. The overlapping associated data family
+  instances that the class relied on are rejected by modern GHCs.
+
+  runRegionT now requires (MonadMask parent, MonadIO parent) and uses bracket
+  from the exceptions package. RegionT has MonadThrow, MonadCatch and MonadMask
+  instances.
+
+* onExit and dup require MonadIO instead of MonadBase IO.
+  Dropped the dependencies on monad-control and transformers-base.
+
+
 0.9
 
 (Relased on: Wed Mar 9 12:20:05 UTC 2011)
